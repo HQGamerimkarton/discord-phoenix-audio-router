@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """discord-phoenix-audio-router
 
-Automatically routes Discord Phoenix's PipeWire stream capture links so viewers only
+Automatically isolates Discord Phoenix's PipeWire stream capture audio so viewers only
 hear audio from the window you are currently sharing (instead of every running app).
 
 How it works:
@@ -11,9 +11,11 @@ How it works:
   3. For Steam/Proton/Wine games whose windows have an empty `desktopFileName`
      (`kwin-screencast-`), resolves the window's `resourceClass` and PID via KWin's
      scripting interface by matching empty `desktopFileName` and video dimensions.
-  4. Physically disconnects (`pw-link -d`) every `discord_capture` audio link that does
-     not belong to the streamed app, and reconnects (`pw-link`) matching links when you
-     switch windows or share a full monitor.
+  4. Mutes non-streamed `discord_capture` nodes in-place via PipeWire SPA
+     `softMute` + `softVolumes` (`pw-cli s <id> Props ...`). Keeping all PipeWire links
+     intact ensures Discord Phoenix's multi-stream audio mixer stays synced on the same
+     audio clock and never stalls when new games (like Fortnite / Unreal Engine) start
+     mid-stream, while blocked apps output pure digital silence (0x00).
 
 Your own local playback (headphones/speakers) is never modified.
 """
@@ -34,6 +36,7 @@ STEAM_APP_RE = re.compile(r"^steam_app_(\d+)$")
 
 last_log_summary: str = ""
 resolved_video_cache: dict[int, tuple[str, int] | None] = {}
+applied_mute_state: dict[int, bool] = {}
 
 
 def read_proc_file(pid: int, name: str) -> str:
@@ -234,7 +237,7 @@ def matches_target(target: str, target_pid: int, audio_props: dict) -> bool:
             if len(pv_norm) >= 3 and pv_norm in tv:
                 return True
 
-    # 4. Process cmdline / comm match (covers Wine/Epic/non-Steam games)
+    # 4. Process cmdline / comm match (covers Wine/Epic/non-Steam games like Fortnite)
     if pid > 0:
         cmdline = read_proc_file(pid, "cmdline").lower()
         comm = read_proc_file(pid, "comm").lower().strip()
@@ -245,47 +248,47 @@ def matches_target(target: str, target_pid: int, audio_props: dict) -> bool:
     return False
 
 
-def disconnect_link(link_id: int) -> bool:
-    res = subprocess.run(
-        ["pw-link", "-d", str(link_id)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return res.returncode == 0
+def get_channel_count(node_obj: dict) -> int:
+    props_list = node_obj.get("info", {}).get("params", {}).get("Props", [])
+    for entry in props_list:
+        cmap = entry.get("channelMap")
+        if isinstance(cmap, list) and cmap:
+            return len(cmap)
+        cvols = entry.get("channelVolumes")
+        if isinstance(cvols, list) and cvols:
+            return len(cvols)
+    return 2
 
 
-def connect_ports(out_port_id: int, in_port_id: int) -> bool:
-    res = subprocess.run(
-        ["pw-link", str(out_port_id), str(in_port_id)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return res.returncode == 0
+def get_current_soft_mute(node_obj: dict) -> bool | None:
+    props_list = node_obj.get("info", {}).get("params", {}).get("Props", [])
+    for entry in props_list:
+        if "softMute" in entry:
+            return bool(entry["softMute"])
+    return None
 
 
-def ensure_connected(
-    src_nid: int,
-    dst_nid: int,
-    ports_by_node: dict[int, list[tuple[int, str, str]]],
-    existing_port_links: set[tuple[int, int]],
-) -> bool:
-    changed = False
-    src_outs = [(pid, ch) for pid, direction, ch in ports_by_node.get(src_nid, []) if direction == "output"]
-    dst_ins = [(pid, ch) for pid, direction, ch in ports_by_node.get(dst_nid, []) if direction == "input"]
-    if not src_outs or not dst_ins:
+def set_soft_mute(node_id: int, node_obj: dict, mute: bool) -> bool:
+    """Mute or unmute a PipeWire capture node cleanly in-place via SPA softMute + softVolumes."""
+    cur = get_current_soft_mute(node_obj)
+    if cur is mute and applied_mute_state.get(node_id) is mute:
         return False
 
-    src_by_ch = {ch: pid for pid, ch in src_outs}
-    for in_pid, in_ch in dst_ins:
-        out_pid = src_by_ch.get(in_ch)
-        if out_pid is None and "MONO" in src_by_ch:
-            out_pid = src_by_ch["MONO"]
-        if out_pid is None and len(src_outs) == 1:
-            out_pid = src_outs[0][0]
-        if out_pid is not None and (out_pid, in_pid) not in existing_port_links:
-            if connect_ports(out_pid, in_pid):
-                changed = True
-    return changed
+    channels = get_channel_count(node_obj)
+    vol = "0.0" if mute else "1.0"
+    vols_str = ", ".join([vol] * channels)
+    mute_str = "true" if mute else "false"
+    pod = f"{{ softMute: {mute_str}, softVolumes: [ {vols_str} ] }}"
+
+    res = subprocess.run(
+        ["pw-cli", "s", str(node_id), "Props", pod],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if res.returncode == 0:
+        applied_mute_state[node_id] = mute
+        return True
+    return False
 
 
 def reconcile() -> bool:
@@ -300,8 +303,7 @@ def reconcile() -> bool:
     nodes: dict[int, dict] = {}
     node_objs: dict[int, dict] = {}
     serial_to_node: dict[str, int] = {}
-    ports_by_node: dict[int, list[tuple[int, str, str]]] = {}
-    links: list[tuple[int, dict]] = []
+    links: list[dict] = []
     audio_pids: set[int] = set()
 
     for obj in data:
@@ -318,19 +320,10 @@ def reconcile() -> bool:
                 pr = props.get("application.process.id")
                 if pr is not None and str(pr).isdigit():
                     audio_pids.add(int(pr))
-        elif otype == "PipeWire:Interface:Port":
-            pid = obj["id"]
-            info = obj.get("info", {})
-            props = info.get("props", {})
-            nid = props.get("node.id")
-            direction = info.get("direction", "")
-            ch = str(props.get("audio.channel", ""))
-            if nid is not None:
-                ports_by_node.setdefault(nid, []).append((pid, direction, ch))
         elif otype == "PipeWire:Interface:Link":
             info = obj.get("info", {})
             if info:
-                links.append((obj["id"], info))
+                links.append(info)
 
     for vid in list(resolved_video_cache.keys()):
         if vid not in nodes:
@@ -345,24 +338,22 @@ def reconcile() -> bool:
         if nname == "discord_capture" or aname == "discord_capture":
             capture_nodes.append(nid)
 
+    active_set = set(capture_nodes)
+    for old_id in list(applied_mute_state.keys()):
+        if old_id not in active_set:
+            del applied_mute_state[old_id]
+
     if not capture_nodes:
         if last_log_summary:
             print("Stream stopped; no discord_capture nodes active.", flush=True)
             last_log_summary = ""
         return False
 
-    active_set = set(capture_nodes)
-
-    links_into_capture: dict[int, list[tuple[int, int]]] = {cid: [] for cid in capture_nodes}
-    existing_port_links: set[tuple[int, int]] = set()
-    for lid, info in links:
-        op = info.get("output-port-id")
-        ip = info.get("input-port-id")
-        if op is not None and ip is not None:
-            existing_port_links.add((op, ip))
+    incoming_by_node: dict[int, int] = {}
+    for info in links:
         in_nid = info.get("input-node-id")
         if in_nid in active_set:
-            links_into_capture[in_nid].append((lid, info.get("output-node-id")))
+            incoming_by_node[in_nid] = info.get("output-node-id")
 
     discord_video_ids = {
         nid
@@ -375,7 +366,7 @@ def reconcile() -> bool:
 
     stream_target: str | None = None
     target_pid: int = 0
-    for _, info in links:
+    for info in links:
         if info.get("input-node-id") in discord_video_ids:
             out_id = info.get("output-node-id")
             out_props = nodes.get(out_id, {})
@@ -394,11 +385,8 @@ def reconcile() -> bool:
 
     if not stream_target or MONITOR_TARGET_RE.match(stream_target.strip().lower()):
         for cid in capture_nodes:
-            target_serial = nodes[cid].get("target.object")
-            src_nid = serial_to_node.get(str(target_serial)) if target_serial is not None else None
-            if src_nid is not None:
-                if ensure_connected(src_nid, cid, ports_by_node, existing_port_links):
-                    modified = True
+            if set_soft_mute(cid, node_objs[cid], False):
+                modified = True
         summary = f"target={stream_target!r} (screen/unknown) -> ALLOW ALL ({len(capture_nodes)})"
         if summary != last_log_summary:
             print(summary, flush=True)
@@ -406,31 +394,29 @@ def reconcile() -> bool:
         return modified
 
     kept: list[str] = []
-    blocked: list[str] = []
+    muted: list[str] = []
 
     for cid in capture_nodes:
         cprops = nodes[cid]
         target_serial = cprops.get("target.object")
         src_nid = serial_to_node.get(str(target_serial)) if target_serial is not None else None
-        if src_nid is None and links_into_capture[cid]:
-            src_nid = links_into_capture[cid][0][1]
+        if src_nid is None:
+            src_nid = incoming_by_node.get(cid)
 
         src_props = nodes.get(src_nid, {}) if src_nid is not None else {}
         src_label = str(src_props.get("application.name") or src_props.get("node.name") or src_nid)
 
         if src_props and matches_target(stream_target, target_pid, src_props):
-            if src_nid is not None:
-                if ensure_connected(src_nid, cid, ports_by_node, existing_port_links):
-                    modified = True
+            if set_soft_mute(cid, node_objs[cid], False):
+                modified = True
             kept.append(f"{cid}:{src_label}")
         else:
-            for lid, _ in links_into_capture[cid]:
-                if disconnect_link(lid):
-                    modified = True
-            blocked.append(f"{cid}:{src_label}")
+            if set_soft_mute(cid, node_objs[cid], True):
+                modified = True
+            muted.append(f"{cid}:{src_label}")
 
     pid_info = f" pid={target_pid}" if target_pid else ""
-    summary = f"target={stream_target!r}{pid_info} | KEEP=[{', '.join(kept)}] | DISCONNECTED=[{', '.join(blocked)}]"
+    summary = f"target={stream_target!r}{pid_info} | KEEP=[{', '.join(kept)}] | MUTED=[{', '.join(muted)}]"
     if summary != last_log_summary:
         print(summary, flush=True)
         last_log_summary = summary

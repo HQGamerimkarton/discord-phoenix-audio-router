@@ -6,7 +6,7 @@ BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 SERVICE_NAME="discord-phoenix-audio-router.service"
 
-for cmd in python3 pw-dump pw-mon pw-link systemctl; do
+for cmd in python3 pw-dump pw-mon pw-cli systemctl; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Error: required command '$cmd' not found." >&2
         exit 1
