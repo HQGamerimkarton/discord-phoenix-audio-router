@@ -1,0 +1,13 @@
+[Unit]
+Description=Automatically route Discord Phoenix stream audio to the streamed window only
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/discord-phoenix-audio-router.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
